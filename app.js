@@ -2443,6 +2443,9 @@ function dueDate(period, day) {
   return Number(day) > 0 ? `${String(Math.trunc(day)).padStart(2, "0")}/${shiftMonth(period, 1).slice(5)}` : "fecha a definir";
 }
 
+// Puntos de tasa de Ganancias que se suman y restan para mostrar el rango de la estimación.
+const GANANCIAS_BANDA_PCT = 5;
+
 // Lo que hay que guardar, separado por mes de pago (no en una sola línea).
 function reserveItems() {
   ensureTaxState();
@@ -2469,12 +2472,28 @@ function reserveItems() {
       iva.push({ period: ym, net, amount: toPay, band: Number(p.ivaBandPorMes || 0), due: dueDate(ym, p.ivaDiaVence), partial: ym === cur });
     }
   });
-  const autRec = taxRecord("AUTONOMOS", cur);
-  const aut = autRec && autRec.status === "pagado" ? 0 : autonomosFor(cur);
-  const ganancias = Math.max(0, (Math.max(0, cumResultado) * p.gananciasPct) / 100 - cumGanRet);
+  // Autónomos: el mes en curso si todavía no se pagó, más cualquier mes anterior cargado y sin pagar.
+  let aut = 0;
+  months.forEach((ym) => {
+    const rec = taxRecord("AUTONOMOS", ym);
+    if (rec && rec.status === "pagado") return;
+    if (rec || ym === cur) aut += autonomosFor(ym);
+  });
+  // Ganancias: acumulado × tasa − retenciones sufridas. La tasa es una aproximación nuestra,
+  // por eso se muestra también un rango de ± GANANCIAS_BANDA_PCT puntos.
+  const gananciasA = (pct) => Math.max(0, (Math.max(0, cumResultado) * pct) / 100 - cumGanRet);
+  const ganancias = gananciasA(p.gananciasPct);
+  const gananciasMin = gananciasA(p.gananciasPct - GANANCIAS_BANDA_PCT);
+  const gananciasMax = gananciasA(p.gananciasPct + GANANCIAS_BANDA_PCT);
   const proveedores = providerPayable().total;
   const now = iva.reduce((s, x) => s + x.amount, 0) + iibb.reduce((s, x) => s + x.amount, 0) + aut + proveedores;
-  return { iva, iibb, aut, ganancias, proveedores, ivaKnown: Boolean(lastIva), lastIva, now, cur };
+  // Mirar además (no suma a "guardar"): compromisos fijos de los próximos 30 días.
+  // Los honorarios del mes en curso se pagan a mes vencido; los autónomos del mes siguiente, a principios de ese mes.
+  const honorariosCargados = state.expenses.some((e) => (e.periodMonth || monthKey(e.date)) === cur && e.category === "Honorarios administración");
+  const proxHonorarios = honorariosCargados ? 0 : Number(p.honorariosMensual || 0);
+  const proxAutonomos = autonomosFor(shiftMonth(cur, 1));
+  const proximos = { honorarios: proxHonorarios, autonomos: proxAutonomos, total: proxHonorarios + proxAutonomos };
+  return { iva, iibb, aut, ganancias, gananciasMin, gananciasMax, proveedores, proximos, ivaKnown: Boolean(lastIva), lastIva, now, cur };
 }
 
 function renderFlowBlock() {
@@ -2497,7 +2516,7 @@ function renderFlowBlock() {
     devHtml.push(`<tr><td>${label}</td><td class="num">${money(a.ganancia)}</td><td class="num">${money(costos)}</td><td class="num">${money(aut)}</td><td class="num">${money(iibb)}</td><td class="num">${money(a.cheque)}</td><td class="num">${money(resultado)}</td><td class="num">${money(gan)}</td><td class="num"><strong>${money(resultado - gan)}</strong></td></tr>`);
   });
   $("#flowRows").innerHTML = `<tr><th>Mes</th><th class="num">Cobrado</th><th class="num">− SIRCREB (est.)</th><th class="num">− Imp. cheque (est.)</th><th class="num">− Pagado a prov.</th><th class="num">− Gastos</th><th class="num">− Impuestos pagados</th><th class="num">Flujo neto</th></tr>${flowHtml.join("")}`;
-  $("#devRows").innerHTML = `<tr><th>Mes</th><th class="num">Ganancia (remitos)</th><th class="num">− Gastos y honorarios</th><th class="num">− Autónomos</th><th class="num">− IIBB</th><th class="num">− Imp. cheque</th><th class="num">Resultado antes de Ganancias</th><th class="num">− Ganancias (est.)</th><th class="num">Le queda a Hojaldra</th></tr>${devHtml.join("")}`;
+  $("#devRows").innerHTML = `<tr><th>Mes</th><th class="num">Ganancia (remitos)</th><th class="num">− Gastos y honorarios</th><th class="num">− Autónomos</th><th class="num">− IIBB</th><th class="num">− Imp. cheque</th><th class="num">Resultado antes de Ganancias</th><th class="num">− Ganancias (est.)</th><th class="num">Ganado, neto de impuestos</th></tr>${devHtml.join("")}`;
 
   const r = reserveItems();
   const rows = [];
@@ -2509,10 +2528,12 @@ function renderFlowBlock() {
   r.iibb.forEach((x) => {
     rows.push(`<tr><td>IIBB de ${escapeHtml(x.period)}${x.partial ? " (mes en curso, se va acumulando)" : ""}<br><span class="legend">se paga en ${escapeHtml(shiftMonth(x.period, 1))} · vence ${escapeHtml(x.due)}</span></td><td class="num">≈ ${money(x.amount)}</td></tr>`);
   });
-  rows.push(`<tr><td>Autónomos del mes en curso</td><td class="num">${money(r.aut)}</td></tr>`);
+  rows.push(`<tr><td>Autónomos pendientes de pago</td><td class="num">${money(r.aut)}</td></tr>`);
   rows.push(`<tr><td>Proveedores (el cliente ya pagó)</td><td class="num">≈ ${money(r.proveedores)}</td></tr>`);
   rows.push(`<tr class="totals-row"><th>Total para guardar ahora${r.ivaKnown ? "" : " (sin IVA)"}</th><th class="num">${money(r.now)}</th></tr>`);
-  rows.push(`<tr><td>Más adelante: Ganancias (acumulado − retenciones sufridas)</td><td class="num">≈ ${money(r.ganancias)}</td></tr>`);
+  rows.push(`<tr><td>Mirar además, próximos 30 días: honorarios del mes en curso<br><span class="legend">No suma al total de arriba.</span></td><td class="num">${money(r.proximos.honorarios)}</td></tr>`);
+  rows.push(`<tr><td>Mirar además, próximos 30 días: autónomos del mes que viene</td><td class="num">${money(r.proximos.autonomos)}</td></tr>`);
+  rows.push(`<tr><td>Aparte, orientativo: Ganancias (acumulado × tasa − retenciones sufridas)<br><span class="legend">La tasa es una aproximación nuestra, sin criterio del contador. Con ± ${GANANCIAS_BANDA_PCT} puntos de tasa: entre ${money(r.gananciasMin)} y ${money(r.gananciasMax)}. No suma al total de arriba.</span></td><td class="num">≈ ${money(r.ganancias)}</td></tr>`);
   $("#reserveRows").innerHTML = rows.join("");
   const band = Number(p.ivaBandPorMes || 0);
   $("#reserveNote").innerHTML = r.ivaKnown
@@ -2574,6 +2595,47 @@ function monthLabel(ym) {
   return new Date(y, m - 1, 1).toLocaleDateString("es-AR", { month: "long", year: "numeric" });
 }
 
+// Controles para mirar ANTES de mandarle la hoja a Pocho. Salen solo en pantalla, no en el PDF.
+// Son informativos: no cambian ningún número, solo dicen qué tan al día y qué tan firme está lo que va a leer.
+const PRESEND_STALE_DAYS = 7;
+function preSendChecks(r) {
+  const today = new Date().toISOString().slice(0, 10);
+  const es = (iso) => iso.split("-").reverse().join("/");
+  const daysAgo = (iso) => Math.round((new Date(today) - new Date(iso)) / 86400000);
+  const latest = (list) => list.filter(isValidISODate).sort().pop() || "";
+  const p = state.taxParams;
+  const lastRemito = latest(state.deliveries.map((d) => d.date));
+  const lastCobro = latest(state.checks.filter((c) => c.status === "ACREDITADO").map(checkCashDate).filter((d) => d <= today));
+  const items = [];
+  const add = (level, text) => items.push({ level, text });
+  const fresh = (label, iso) => {
+    if (!iso) return add("warn", `No hay ${label} cargados.`);
+    const n = daysAgo(iso);
+    add(n > PRESEND_STALE_DAYS ? "warn" : "ok", `Último ${label.replace(/s$/, "")} cargado: ${es(iso)} (${n === 0 ? "hoy" : `hace ${n} día${n === 1 ? "" : "s"}`}).`);
+  };
+  fresh("remitos", lastRemito);
+  fresh("cobros", lastCobro);
+  const vencidos = state.checks.filter((c) => c.status === "RECIBIDO" && isValidISODate(c.fechaPago) && c.fechaPago <= today);
+  if (vencidos.length) {
+    add("warn", `${vencidos.length} cheque${vencidos.length === 1 ? "" : "s"} con fecha de acreditación cumplida (${money(vencidos.reduce((t, c) => t + Number(c.monto || 0), 0))}) siguen como "recibido". Si ya se acreditaron, marcalos.`);
+  } else add("ok", "No hay cheques con fecha cumplida pendientes de marcar.");
+  const months = monthsFromStart();
+  const sinPrecio = state.deliveries.filter((d) => months.includes(monthKey(d.date)) && totalsFor(d).ruleMissing);
+  if (sinPrecio.length) {
+    const porMes = {};
+    sinPrecio.forEach((d) => { const m = monthKey(d.date); porMes[m] = (porMes[m] || 0) + 1; });
+    add("warn", `${sinPrecio.length} remito${sinPrecio.length === 1 ? "" : "s"} sin regla de precio (se cuentan en $0 y bajan lo ganado): ${Object.keys(porMes).sort().map((m) => `${monthLabel(m)} ${porMes[m]}`).join(", ")}.`);
+  } else add("ok", "Todos los remitos tienen regla de precio.");
+  const estimados = [];
+  r.iva.forEach((x) => estimados.push(`IVA de ${monthLabel(x.period)}`));
+  r.iibb.forEach((x) => { if (!taxRecord("IIBB", x.period)) estimados.push(`Ingresos Brutos de ${monthLabel(x.period)}`); });
+  if (estimados.length) add("warn", `Estimado, sin el número real del contador: ${estimados.join("; ")}.`);
+  else add("ok", "Los impuestos del período vienen de números confirmados.");
+  if (!Number(p.ivaDiaVence) || !Number(p.iibbDiaVence)) add("warn", "Faltan los días de vencimiento de IVA o IIBB: la hoja dice \"a confirmar con el contador\".");
+  if (r.aut > 0) add("warn", `Hay autónomos sin marcar como pagados (${money(r.aut)}). Si ya se pagaron, marcalos para que no sumen.`);
+  return { items, lastRemito, lastCobro, es };
+}
+
 function renderSummary() {
   ensureTaxState();
   if (!$("#summaryCards")) return; // index.html viejo
@@ -2583,46 +2645,55 @@ function renderSummary() {
   const last = closed.length ? closed[closed.length - 1] : null;
   const lastRes = last ? monthResult(last) : null;
   const r = reserveItems();
+  const pre = preSendChecks(r);
+  if ($("#preSendList")) {
+    $("#preSendList").innerHTML = pre.items.map((x) => `<li><span class="${x.level === "ok" ? "ok" : "warn"}">${x.level === "ok" ? "✔" : "⚠"}</span><span>${escapeHtml(x.text)}</span></li>`).join("");
+  }
   // Colchón: si el IVA da más de lo estimado, el próximo pago es el que más se nota.
   const colchon = r.ivaKnown && r.iva.length ? r.iva[0].band : 0;
   const total = r.now + colchon;
 
   $("#summaryCards").innerHTML = `<div class="summary-card primary"><span>Para guardar ya</span><strong>${friendlyMoney(total)}</strong><small>Impuestos que vienen y proveedores ya cobrados, con un colchón de ${friendlyMoney(colchon)} por si el IVA da más.</small></div>`
-    + `<div class="summary-card"><span>Le quedó a Hojaldra · ${last ? escapeHtml(monthLabel(last)) : "—"}</span><strong>${lastRes ? friendlyMoney(lastRes.leQueda) : "—"}</strong><small>Después de impuestos, gastos y honorarios.</small></div>`;
+    + `<div class="summary-card"><span>Ganó Hojaldra · ${last ? escapeHtml(monthLabel(last)) : "—"}</span><strong>${lastRes ? friendlyMoney(lastRes.leQueda) : "—"}</strong><small>Después de impuestos, gastos y honorarios. Es lo ganado, no plata en el banco.</small></div>`;
 
   const rows = [`<tr><th>Concepto</th><th class="num">Aprox.</th><th class="num">Puede llegar a</th><th>Vence</th></tr>`];
   rows.push(`<tr><td>Proveedores (el cliente ya pagó)</td><td class="num">${money(r.proveedores)}</td><td class="num">—</td><td>a medida que facturan</td></tr>`);
   if (!r.ivaKnown) rows.push(`<tr><td>IVA</td><td class="num" colspan="3">Cargá las DDJJ de IVA para estimarlo</td></tr>`);
   r.iva.forEach((x) => rows.push(`<tr><td>IVA de ${escapeHtml(x.period)}${x.partial ? " (se va acumulando)" : ""}</td><td class="num">${money(x.amount)}</td><td class="num">${money(x.amount + x.band)}</td><td>${escapeHtml(x.due)}</td></tr>`));
   r.iibb.forEach((x) => rows.push(`<tr><td>IIBB de ${escapeHtml(x.period)}${x.partial ? " (se va acumulando)" : ""}</td><td class="num">${money(x.amount)}</td><td class="num">—</td><td>${escapeHtml(x.due)}</td></tr>`));
-  if (r.aut > 0) rows.push(`<tr><td>Autónomos del mes</td><td class="num">${money(r.aut)}</td><td class="num">—</td><td>este mes</td></tr>`);
+  if (r.aut > 0) rows.push(`<tr><td>Autónomos pendientes de pago</td><td class="num">${money(r.aut)}</td><td class="num">—</td><td>ya</td></tr>`);
   rows.push(`<tr class="totals-row"><th>Total para guardar ahora (con colchón)</th><th class="num">${money(total)}</th><th></th><th></th></tr>`);
-  rows.push(`<tr><td>Más adelante: Ganancias</td><td class="num">${money(r.ganancias)}</td><td class="num">—</td><td>2027</td></tr>`);
+  rows.push(`<tr><td>Mirar además: honorarios del mes en curso (no suma arriba)</td><td class="num">${money(r.proximos.honorarios)}</td><td class="num">—</td><td>próximos 30 días</td></tr>`);
+  rows.push(`<tr><td>Mirar además: autónomos del mes que viene (no suma arriba)</td><td class="num">${money(r.proximos.autonomos)}</td><td class="num">—</td><td>próximos 30 días</td></tr>`);
+  rows.push(`<tr><td>Aparte, orientativo: Ganancias (sin criterio del contador)</td><td class="num">${money(r.ganancias)}</td><td class="num">${money(r.gananciasMax)}</td><td>2027</td></tr>`);
   $("#summaryReserveRows").innerHTML = rows.join("");
 
-  $("#summaryMonthRows").innerHTML = `<tr><th>Mes</th><th class="num">Ganancia del negocio</th><th class="num">Impuestos</th><th class="num">Gastos y honorarios</th><th class="num">Le quedó a Hojaldra</th></tr>`
+  $("#summaryMonthRows").innerHTML = `<tr><th>Mes</th><th class="num">Ganancia del negocio</th><th class="num">Impuestos</th><th class="num">Gastos y honorarios</th><th class="num">Ganado, neto de impuestos</th></tr>`
     + (closed.length ? closed.map((ym) => {
       const x = monthResult(ym);
       return `<tr><td>${escapeHtml(monthLabel(ym))}</td><td class="num">${money(x.ganancia)}</td><td class="num">${money(x.impuestos)}</td><td class="num">${money(x.costos)}</td><td class="num"><strong>${money(x.leQueda)}</strong></td></tr>`;
     }).join("") : `<tr><td class="empty" colspan="5">Todavía no hay un mes cerrado.</td></tr>`);
 
   // Hoja para Pocho: lenguaje simple, importes redondeados, solo lo importante.
-  const prep = new Date().toLocaleDateString("es-AR");
+  const prep = new Date().toLocaleDateString("es-AR") + " a las " + new Date().toLocaleTimeString("es-AR", { hour: "2-digit", minute: "2-digit" });
   const row = (title, sub, value) => `<div class="ps-row"><span>${title}${sub ? `<br><small>${sub}</small>` : ""}</span><strong>${value}</strong></div>`;
+  // Si todavía no cargaste el día de vencimiento, no se inventa una fecha.
+  const dueTxt = (due) => (/\d/.test(due) ? `Se paga hasta el ${escapeHtml(due)}.` : "Vencimiento: a confirmar con el contador.");
   let guardar = row("Pago a proveedores", "Ya se lo cobramos a los clientes.", friendlyMoney(r.proveedores));
   r.iva.filter((x) => x.amount > 0 || !x.partial).forEach((x) => {
-    guardar += row(`IVA de ${escapeHtml(monthLabel(x.period))}${x.partial ? " (hasta hoy)" : ""}`, `Se paga hasta el ${escapeHtml(x.due)}.`, friendlyMoney(x.amount));
+    guardar += row(`IVA de ${escapeHtml(monthLabel(x.period))}${x.partial ? " (hasta hoy)" : ""}`, dueTxt(x.due), friendlyMoney(x.amount));
   });
   r.iibb.forEach((x) => {
-    guardar += row(`Ingresos Brutos de ${escapeHtml(monthLabel(x.period))}${x.partial ? " (hasta hoy)" : ""}`, `Se paga hasta el ${escapeHtml(x.due)}.`, friendlyMoney(x.amount));
+    guardar += row(`Ingresos Brutos de ${escapeHtml(monthLabel(x.period))}${x.partial ? " (hasta hoy)" : ""}`, dueTxt(x.due), friendlyMoney(x.amount));
   });
-  if (r.aut > 0) guardar += row("Autónomos de este mes", "", friendlyMoney(r.aut));
+  if (r.aut > 0) guardar += row("Autónomos pendientes", "", friendlyMoney(r.aut));
   if (colchon > 0) guardar += row("Colchón por si el IVA da más", "Es un margen de seguridad.", friendlyMoney(colchon));
   const quedo = closed.slice(-3).map((ym) => row(escapeHtml(monthLabel(ym)), "", friendlyMoney(monthResult(ym).leQueda))).join("");
-  $("#printSheet").innerHTML = `<h1>Tu plata · ${last ? escapeHtml(monthLabel(last)) : ""}</h1><p class="ps-sub">Hojaldra · preparado el ${escapeHtml(prep)}</p>`
-    + `<h2>Cuánto te quedó cada mes</h2>${quedo}<p class="ps-note">Es lo que ganó el negocio para vos, después de pagar impuestos, gastos y honorarios.</p>`
+  $("#printSheet").innerHTML = `<h1>Tu plata · ${last ? escapeHtml(monthLabel(last)) : ""}</h1><p class="ps-sub">Hojaldra · preparado el ${escapeHtml(prep)}</p><p class="ps-sub">Información cargada hasta el ${pre.lastRemito ? pre.es(pre.lastRemito) : "—"} (remitos) y el ${pre.lastCobro ? pre.es(pre.lastCobro) : "—"} (cobros).</p>`
+    + `<h2>Cuánto ganó el negocio cada mes</h2>${quedo}<p class="ps-note">Es lo que ganó el negocio, después de impuestos, gastos y honorarios. No es plata en el banco: parte todavía no se cobró y parte son impuestos que ya se pagaron por adelantado.</p>`
     + `<h2>Lo que tenés que guardar (no es tuyo)</h2>${guardar}<div class="ps-row ps-total"><strong>Total para guardar ahora</strong><strong>${friendlyMoney(total)}</strong></div>`
-    + `<h2>Más adelante</h2>${row("Ganancias del año", "Se paga en 2027. Lo vamos juntando.", friendlyMoney(r.ganancias))}`
+    + `<h2>Además, en los próximos 30 días</h2>${row("Honorarios del mes en curso", "Se pagan a mes vencido.", friendlyMoney(r.proximos.honorarios))}${row("Autónomos del mes que viene", "", friendlyMoney(r.proximos.autonomos))}<p class="ps-note">Esto no está sumado en el total para guardar.</p>`
+    + `<h2>Más adelante</h2>${row("Ganancias del año", `Se paga en 2027. Es una estimación y todavía no hay criterio del contador: entre ${friendlyMoney(r.gananciasMin)} y ${friendlyMoney(r.gananciasMax)} según la tasa. No está sumada arriba.`, friendlyMoney(r.ganancias))}`
     + `<div class="ps-box"><h2>¿Cuánto puedo gastar?</h2><p>Saldo del banco hoy: ______________ &nbsp;−&nbsp; Para guardar: <strong>${friendlyMoney(total)}</strong> &nbsp;=&nbsp; Podés gastar: ______________</p></div>`
     + `<p class="ps-note">Son estimaciones. Cuando el contador confirme los impuestos, se actualizan.</p>`;
 }

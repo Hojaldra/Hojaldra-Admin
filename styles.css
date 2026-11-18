@@ -805,6 +805,13 @@ td details[open] summary {
   margin-top: 4px;
 }
 
+/* Controles previos al envío (solo pantalla). */
+.presend li {
+  justify-content: flex-start;
+  align-items: flex-start;
+  gap: 8px;
+}
+
 /* Hoja imprimible para Pocho: oculta en pantalla, es lo único que sale al imprimir. */
 .print-only {
   display: none;
@@ -867,6 +874,17 @@ td details[open] summary {
 
   body > *:not(#printSheet) {
     display: none !important;
+  }
+
+  #printSheet h2 {
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+
+  .ps-row,
+  .ps-box {
+    break-inside: avoid;
+    page-break-inside: avoid;
   }
 
   #printSheet {
