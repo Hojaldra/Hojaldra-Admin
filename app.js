@@ -1054,6 +1054,7 @@ function render() {
   renderIvaPosition();
   renderTaxBlock();
   renderFlowBlock();
+  renderStability();
   renderSummary();
   renderPagosTab();
   saveState();
@@ -2504,18 +2505,20 @@ function renderFlowBlock() {
   const cur = months[months.length - 1];
   const flowHtml = [];
   const devHtml = [];
+  let flujoAcum = 0;
   months.forEach((ym) => {
     const a = flowAgg(ym);
+    flujoAcum += a.flujo;
     const costos = monthCosts(ym);
     const aut = autonomosFor(ym);
     const iibb = iibbDeterminadoFor(ym);
     const resultado = a.ganancia - costos - aut - iibb - a.cheque;
     const gan = (Math.max(0, resultado) * p.gananciasPct) / 100;
     const label = `${ym}${ym === cur ? " (en curso)" : ""}`;
-    flowHtml.push(`<tr><td>${label}</td><td class="num">${money(a.cobrado)}</td><td class="num">${money(a.sircreb)}</td><td class="num">${money(a.cheque)}</td><td class="num">${money(a.prov)}</td><td class="num">${money(a.gastos)}</td><td class="num">${money(a.impPagados)}</td><td class="num"><strong>${money(a.flujo)}</strong></td></tr>`);
+    flowHtml.push(`<tr><td>${label}</td><td class="num">${money(a.cobrado)}</td><td class="num">${money(a.sircreb)}</td><td class="num">${money(a.cheque)}</td><td class="num">${money(a.prov)}</td><td class="num">${money(a.gastos)}</td><td class="num">${money(a.impPagados)}</td><td class="num"><strong>${money(a.flujo)}</strong></td><td class="num">${money(flujoAcum)}</td><td class="num">${a.cobrado > 0 ? Math.round((a.prov / a.cobrado) * 100) + " %" : "—"}</td></tr>`);
     devHtml.push(`<tr><td>${label}</td><td class="num">${money(a.ganancia)}</td><td class="num">${money(costos)}</td><td class="num">${money(aut)}</td><td class="num">${money(iibb)}</td><td class="num">${money(a.cheque)}</td><td class="num">${money(resultado)}</td><td class="num">${money(gan)}</td><td class="num"><strong>${money(resultado - gan)}</strong></td></tr>`);
   });
-  $("#flowRows").innerHTML = `<tr><th>Mes</th><th class="num">Cobrado</th><th class="num">− SIRCREB (est.)</th><th class="num">− Imp. cheque (est.)</th><th class="num">− Pagado a prov.</th><th class="num">− Gastos</th><th class="num">− Impuestos pagados</th><th class="num">Flujo neto</th></tr>${flowHtml.join("")}`;
+  $("#flowRows").innerHTML = `<tr><th>Mes</th><th class="num">Cobrado</th><th class="num">− SIRCREB (est.)</th><th class="num">− Imp. cheque (est.)</th><th class="num">− Pagado a prov.</th><th class="num">− Gastos</th><th class="num">− Impuestos pagados</th><th class="num">Flujo neto</th><th class="num">Acumulado</th><th class="num">% de lo cobrado que va a proveedores</th></tr>${flowHtml.join("")}`;
   $("#devRows").innerHTML = `<tr><th>Mes</th><th class="num">Ganancia (remitos)</th><th class="num">− Gastos y honorarios</th><th class="num">− Autónomos</th><th class="num">− IIBB</th><th class="num">− Imp. cheque</th><th class="num">Resultado antes de Ganancias</th><th class="num">− Ganancias (est.)</th><th class="num">Ganado, neto de impuestos</th></tr>${devHtml.join("")}`;
 
   const r = reserveItems();
@@ -2539,6 +2542,85 @@ function renderFlowBlock() {
   $("#reserveNote").innerHTML = r.ivaKnown
     ? `IVA: se estima por remitos desde la última DDJJ cargada (${escapeHtml(r.lastIva.period)}), descontando las retenciones de IVA de las OPs y el saldo a favor, que se va usando mes a mes (${money(Math.max(0, r.lastIva.pasa))} al empezar). El margen de ± ${money(band)} por mes es lo que se desvió el estimado contra las DDJJ de agosto y septiembre. Cuando cargues la DDJJ real de un mes, reemplaza a la estimación.`
     : "Todavía no hay DDJJ de IVA cargadas en el panel de IVA, así que no puedo estimar cuánto reservar. Cargá agosto y septiembre y aparece solo.";
+}
+
+// Caja de los próximos 30 días e indicadores de estabilidad. Solo lectura: no cambia ningún número.
+function renderStability() {
+  if (!$("#cashCalRows")) return; // index.html viejo
+  const today = new Date().toISOString().slice(0, 10);
+  const limit = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
+  const es = (iso) => iso.split("-").reverse().join("/");
+  const clientName = (id) => (byId(state.clients, id) || {}).name || id || "—";
+  const pct = (part, total) => (total > 0 ? `${Math.round((part / total) * 100)} %` : "—");
+  const sum = (list) => list.reduce((t, c) => t + Number(c.monto || 0), 0);
+  const days = (a, b) => Math.round((new Date(b) - new Date(a)) / 86400000);
+  const months = monthsFromStart();
+  const r = reserveItems();
+  const colchon = r.ivaKnown && r.iva.length ? r.iva[0].band : 0;
+  const clientOfCheck = (c) => { const o = byId(state.paymentOrders, c.paymentOrderId); return o ? o.clientId : null; };
+
+  // --- Cheques ya recibidos contra lo ya comprometido ---
+  const recibidos = state.checks.filter((c) => c.status === "RECIBIDO");
+  const vencidos = recibidos.filter((c) => { const d = checkCashDate(c); return isValidISODate(d) && d <= today; });
+  const proximos = recibidos
+    .filter((c) => { const d = checkCashDate(c); return isValidISODate(d) && d > today && d <= limit; })
+    .sort((a, b) => checkCashDate(a).localeCompare(checkCashDate(b)));
+  const entra = sum(vencidos) + sum(proximos);
+  const guardar = r.now + colchon;
+  const rows = [];
+  if (vencidos.length) rows.push(`<tr><td>Fecha cumplida, falta marcarlos como acreditados (${vencidos.length})</td><td class="num">${money(sum(vencidos))}</td></tr>`);
+  proximos.forEach((c) => rows.push(`<tr><td>${es(checkCashDate(c))} · ${escapeHtml(clientName(clientOfCheck(c)))}</td><td class="num">${money(c.monto)}</td></tr>`));
+  rows.push(`<tr class="totals-row"><th>Entra de cheques ya recibidos (hasta el ${es(limit)})</th><th class="num">${money(entra)}</th></tr>`);
+  rows.push(`<tr><td>Hay que guardar (lo ya generado, con el colchón de IVA)</td><td class="num">${money(guardar)}</td></tr>`);
+  rows.push(`<tr><td>Mirar además: honorarios y autónomos de los próximos 30 días</td><td class="num">${money(r.proximos.total)}</td></tr>`);
+  rows.push(`<tr class="totals-row"><th>Diferencia: cheques que entran menos lo comprometido</th><th class="num">${money(entra - guardar - r.proximos.total)}</th></tr>`);
+  $("#cashCalRows").innerHTML = rows.join("");
+  $("#cashCalNote").textContent = "Solo cuenta cheques ya recibidos. No incluye cobros por transferencia que lleguen ni pagos a proveedores de ventas nuevas. Al acreditarse, el banco descuenta cerca de un 3 % (SIRCREB e impuesto al cheque).";
+
+  // --- Indicadores ---
+  const ventas = {};
+  let ventasTot = 0;
+  state.deliveries.forEach((d) => {
+    if (!months.includes(monthKey(d.date))) return;
+    const v = totalsFor(d).saleNet || 0;
+    ventas[d.clientId] = (ventas[d.clientId] || 0) + v;
+    ventasTot += v;
+  });
+  const topVentas = Object.entries(ventas).sort((a, b) => b[1] - a[1]).slice(0, 3);
+  const topVentasSum = topVentas.reduce((t, x) => t + x[1], 0);
+
+  const enOrden = new Set(state.paymentOrders.flatMap((o) => o.invoiceIds || []));
+  const sinOrden = state.invoices.filter((i) => i.type === "client" && i.status !== "PAGO" && !enOrden.has(i.id));
+  const porCobrar = {};
+  let porCobrarTot = 0;
+  const addPC = (cid, amount) => { porCobrar[cid] = (porCobrar[cid] || 0) + amount; porCobrarTot += amount; };
+  recibidos.forEach((c) => addPC(clientOfCheck(c), Number(c.monto || 0)));
+  sinOrden.forEach((i) => addPC(i.clientId, Number(i.amountGross || 0)));
+  const topPC = Object.entries(porCobrar).sort((a, b) => b[1] - a[1])[0];
+
+  let pesoTot = 0;
+  let pesoDias = 0;
+  state.invoices.forEach((i) => {
+    if (i.type !== "client" || i.status !== "PAGO" || !isValidISODate(i.issueDate) || !isValidISODate(i.paymentDate)) return;
+    if (!months.includes(monthKey(i.issueDate))) return;
+    const a = Number(i.amountGross || 0);
+    pesoTot += a;
+    pesoDias += a * days(i.issueDate, i.paymentDate);
+  });
+
+  const edad = { "0 a 15 días": 0, "16 a 30": 0, "31 a 60": 0, "más de 60": 0 };
+  sinOrden.forEach((i) => {
+    if (!isValidISODate(i.issueDate)) return;
+    const n = days(i.issueDate, today);
+    edad[n <= 15 ? "0 a 15 días" : n <= 30 ? "16 a 30" : n <= 60 ? "31 a 60" : "más de 60"] += Number(i.amountGross || 0);
+  });
+
+  const k = [];
+  k.push(`<tr><td>Ventas desde agosto: peso de los 3 clientes principales<br><span class="legend">${topVentas.map(([id, v]) => `${escapeHtml(clientName(id))} ${pct(v, ventasTot)}`).join(" · ") || "—"}</span></td><td class="num">${pct(topVentasSum, ventasTot)}</td></tr>`);
+  k.push(`<tr><td>Por cobrar (cheques recibidos + facturas sin orden de pago)<br><span class="legend">${topPC ? `Mayor exposición: ${escapeHtml(clientName(topPC[0]))}, ${money(topPC[1])} (${pct(topPC[1], porCobrarTot)} de lo por cobrar)` : "—"}</span></td><td class="num">${money(porCobrarTot)}</td></tr>`);
+  k.push(`<tr><td>Días promedio de cobro (facturas pagadas, emitidas desde agosto)</td><td class="num">${pesoTot > 0 ? Math.round(pesoDias / pesoTot) + " días" : "—"}</td></tr>`);
+  k.push(`<tr><td>Facturas sin cobrar ni orden de pago, por antigüedad<br><span class="legend">${Object.entries(edad).map(([n, v]) => `${n}: ${money(v)}`).join(" · ")}</span></td><td class="num">${money(sinOrden.reduce((t, i) => t + Number(i.amountGross || 0), 0))}</td></tr>`);
+  $("#kpiRows").innerHTML = k.join("");
 }
 
 // Ganado (devengado) vs. cobrado (percibido), mes a mes y comparable: los dos sin IVA.
